@@ -1,19 +1,16 @@
-use core::future::{self, Future};
-use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use axum::http::Uri;
-use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, Stream, StreamExt};
 use rand::Rng;
 use tokio::net::TcpStream;
 use tokio::time;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-use tokio_stream::wrappers::IntervalStream;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::{self, ClientRequestBuilder, Message};
+use tokio_tungstenite::tungstenite::{ClientRequestBuilder, Error, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
@@ -26,125 +23,89 @@ use crate::stream::{Event, Subscriber};
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const STABLE_AFTER: Duration = Duration::from_secs(3);
 const RECONNECT_DELAY_BASE_MS: u64 = 500;
 const RECONNECT_DELAY_CAP_MS: u64 = 10_000;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type AttemptResult = anyhow::Result<StopReason>;
+
+enum StopReason {
+    SessionEnded,
+    ServerHalted,
+    ServerTooOld,
+    IncompatibleProtocol,
+}
 
 pub async fn forward<N: Notifier>(
     url: url::Url,
     subscriber: Subscriber,
-    mut notifier: N,
+    notifier: N,
     shutdown_token: CancellationToken,
 ) -> anyhow::Result<()> {
     info!("forwarding to {url}");
-    let mut reconnect_attempt = 0;
-    let mut connection_count: u64 = 0;
+    let mut status = ConnectionStatus::new(notifier);
 
     loop {
-        let session_stream = subscriber.subscribe().await?;
-        let conn = connect_and_forward(&url, session_stream);
-        tokio::pin!(conn);
+        // Subscribe before connecting so we can drain buffered events even if
+        // the session ends during the handshake.
+        let events = subscriber.subscribe().await?;
 
-        let result = tokio::select! {
-            result = &mut conn => result,
+        match forward_once(&url, events, &mut status).await {
+            Ok(reason) => {
+                status.stopped(reason).await;
 
-            _ = time::sleep(Duration::from_secs(3)) => {
-                if reconnect_attempt > 0 {
-                    if connection_count == 0 {
-                        let _ = notifier.notify("Connected to the server".to_string()).await;
-                    } else {
-                        let _ = notifier.notify("Reconnected to the server".to_string()).await;
-                    }
-                }
-
-                connection_count += 1;
-                reconnect_attempt = 0;
-
-                conn.await
-            }
-        };
-
-        match result {
-            Ok(halted) => {
-                if halted {
-                    let _ = notifier
-                        .notify("Stream halted by the server".to_string())
-                        .await;
-                }
-
-                break;
+                return Ok(());
             }
 
-            Err(e) => {
-                if let Some(tungstenite::error::Error::Protocol(
-                    tungstenite::error::ProtocolError::SecWebSocketSubProtocolError(_),
-                )) = e.downcast_ref::<tungstenite::error::Error>()
-                {
-                    // This happens when the server accepts the websocket connection
-                    // but doesn't properly perform the protocol negotiation.
-                    // This applies to asciinema-server v20241103 and earlier.
-
-                    let _ = notifier
-                        .notify("The server version is too old, forwarding failed".to_string())
-                        .await;
-
-                    break;
-                }
-
-                if let Some(tungstenite::error::Error::Http(response)) =
-                    e.downcast_ref::<tungstenite::error::Error>()
-                {
-                    if response.status().as_u16() == 400 {
-                        // This happens when the server doesn't support our protocol (version).
-                        // This applies to asciinema-server versions newer than v20241103.
-
-                        let _ = notifier
-                            .notify(
-                                "CLI not compatible with the server, forwarding failed".to_string(),
-                            )
-                            .await;
-
-                        break;
-                    }
-                }
-
-                error!("connection error: {e}");
-
-                if reconnect_attempt == 0 {
-                    if connection_count == 0 {
-                        let _ = notifier
-                            .notify("Cannot connect to the server, retrying...".to_string())
-                            .await;
-                    } else {
-                        let _ = notifier
-                            .notify("Disconnected from the server, reconnecting...".to_string())
-                            .await;
-                    }
-                }
-            }
+            Err(error) => error!("connection error: {error}"),
         }
 
-        let delay = exponential_delay(reconnect_attempt);
-        reconnect_attempt = reconnect_attempt.saturating_add(1);
-        info!("reconnecting in {delay} ms");
+        let delay = status.failed().await;
+        info!("reconnecting in {} ms", delay.as_millis());
 
+        // Watch for shutdown during backoff, not during an attempt,
+        // so an active attempt can still send the final events.
         tokio::select! {
-            _ = time::sleep(Duration::from_millis(delay)) => (),
-            _ = shutdown_token.cancelled() => break
+            _ = shutdown_token.cancelled() => return Ok(()),
+            _ = time::sleep(delay) => (),
         }
     }
-
-    Ok(())
 }
 
-async fn connect_and_forward(
+async fn forward_once(
     url: &url::Url,
-    session_stream: impl Stream<Item = Result<Event, BroadcastStreamRecvError>> + Unpin,
-) -> anyhow::Result<bool> {
+    events: impl Stream<Item = Result<Event, BroadcastStreamRecvError>> + Unpin,
+    status: &mut ConnectionStatus<impl Notifier>,
+) -> AttemptResult {
     let request = build_request(url)?;
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true).await?;
-    info!("connected to the endpoint");
 
-    handle_socket(ws, get_alis_stream(session_stream)).await
+    let ws = match tokio_tungstenite::connect_async_with_config(request, None, true).await {
+        Ok((ws, _)) => ws,
+
+        Err(Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_))) => {
+            return Ok(StopReason::ServerTooOld);
+        }
+
+        Err(Error::Http(response)) if response.status() == 400 => {
+            return Ok(StopReason::IncompatibleProtocol);
+        }
+
+        Err(error) => return Err(error.into()),
+    };
+
+    info!("connected to the endpoint");
+    let forwarding = pump(ws, events);
+    tokio::pin!(forwarding);
+
+    tokio::select! {
+        result = &mut forwarding => return result,
+        _ = time::sleep(STABLE_AFTER) => (),
+    }
+
+    status.stable().await;
+
+    forwarding.await
 }
 
 fn build_request(url: &url::Url) -> anyhow::Result<ClientRequestBuilder> {
@@ -155,78 +116,63 @@ fn build_request(url: &url::Url) -> anyhow::Result<ClientRequestBuilder> {
         .with_header("user-agent", api::build_user_agent()))
 }
 
-fn get_alis_stream(
-    stream: impl Stream<Item = Result<Event, BroadcastStreamRecvError>>,
-) -> impl Stream<Item = anyhow::Result<Message>> {
-    alis::stream(stream)
-        .map(ws_result)
-        .chain(futures_util::stream::once(future::ready(Ok(
-            close_message(),
-        ))))
-}
-
-async fn handle_socket<T>(
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    alis_messages: T,
-) -> anyhow::Result<bool>
-where
-    T: Stream<Item = anyhow::Result<Message>> + Unpin,
-{
-    let (mut sink, mut stream) = ws.split();
-    let mut alis_messages = alis_messages;
-    let mut pings = ping_stream();
-    let mut ping_timeout: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(future::pending());
+async fn pump(
+    mut ws: Socket,
+    events: impl Stream<Item = Result<Event, BroadcastStreamRecvError>> + Unpin,
+) -> AttemptResult {
+    let mut frames = alis::stream(events);
+    let mut pings = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    let mut awaiting_pong = false;
+    let pong_timeout = time::sleep(PING_TIMEOUT);
+    tokio::pin!(pong_timeout);
 
     loop {
         tokio::select! {
-            message = alis_messages.next() => {
-                match message {
-                    Some(message) => {
-                        send_with_timeout(&mut sink, message?).await??;
-                    },
+            frame = frames.next() => {
+                match frame {
+                    Some(frame) => send(&mut ws, Message::binary(frame?)).await?,
 
                     None => {
-                        return Ok(false);
+                        send(&mut ws, close_message()).await?;
+
+                        return Ok(StopReason::SessionEnded);
                     }
                 }
-            },
-
-            ping = pings.next() => {
-                send_with_timeout(&mut sink, ping.unwrap()).await??;
-                ping_timeout = Box::pin(time::sleep(PING_TIMEOUT));
             }
 
-            _ = &mut ping_timeout => bail!("ping timeout"),
-
-            message = stream.next() => {
+            message = ws.next() => {
                 match message {
-                    Some(Ok(Message::Close(close_frame))) => {
-                        handle_close_frame(close_frame)?;
-                        return Ok(true);
-                    },
+                    Some(Ok(Message::Close(frame))) => {
+                        handle_close_frame(frame)?;
 
+                        return Ok(StopReason::ServerHalted);
+                    }
+
+                    Some(Ok(Message::Pong(_))) => awaiting_pong = false,
                     Some(Ok(Message::Ping(_))) => (),
-
-                    Some(Ok(Message::Pong(_))) => {
-                        ping_timeout = Box::pin(future::pending());
-                    },
-
-                    Some(Ok(msg)) => debug!("unexpected message from the server: {msg:?}"),
-                    Some(Err(e)) => bail!(e),
-                    None => bail!("SplitStream closed")
+                    Some(Ok(other)) => debug!("unexpected message from the server: {other:?}"),
+                    Some(Err(error)) => return Err(error.into()),
+                    None => bail!("WebSocket ended without a close frame"),
                 }
             }
+
+            _ = pings.tick(), if !awaiting_pong => {
+                send(&mut ws, Message::Ping(Default::default())).await?;
+                pong_timeout.as_mut().reset(time::Instant::now() + PING_TIMEOUT);
+                awaiting_pong = true;
+            }
+
+            _ = &mut pong_timeout, if awaiting_pong => bail!("ping timeout"),
         }
     }
 }
 
-async fn send_with_timeout(
-    sink: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
-    message: Message,
-) -> anyhow::Result<Result<(), tungstenite::Error>> {
-    time::timeout(SEND_TIMEOUT, sink.send(message))
+async fn send(ws: &mut Socket, message: Message) -> anyhow::Result<()> {
+    time::timeout(SEND_TIMEOUT, ws.send(message))
         .await
-        .map_err(|_| anyhow!("send timeout"))
+        .map_err(|_| anyhow!("send timeout"))??;
+
+    Ok(())
 }
 
 fn handle_close_frame(frame: Option<CloseFrame>) -> anyhow::Result<()> {
@@ -255,13 +201,6 @@ fn exponential_delay(attempt: usize) -> u64 {
     rng.random_range((exp / 2)..exp)
 }
 
-fn ws_result(m: Result<Vec<u8>, BroadcastStreamRecvError>) -> anyhow::Result<Message> {
-    match m {
-        Ok(bytes) => Ok(Message::binary(bytes)),
-        Err(e) => Err(anyhow::anyhow!(e)),
-    }
-}
-
 fn close_message() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Normal,
@@ -269,15 +208,173 @@ fn close_message() -> Message {
     }))
 }
 
-fn ping_stream() -> impl Stream<Item = Message> {
-    IntervalStream::new(time::interval(PING_INTERVAL))
-        .skip(1)
-        .map(|_| Message::Ping(vec![].into()))
+struct ConnectionStatus<N> {
+    notifier: N,
+    ever_stable: bool,
+    failures: usize,
+}
+
+impl<N: Notifier> ConnectionStatus<N> {
+    fn new(notifier: N) -> Self {
+        Self {
+            notifier,
+            ever_stable: false,
+            failures: 0,
+        }
+    }
+
+    async fn stable(&mut self) {
+        if self.failures > 0 {
+            let message = if self.ever_stable {
+                "Reconnected to the server"
+            } else {
+                "Connected to the server"
+            };
+
+            self.notify(message).await;
+        }
+
+        self.ever_stable = true;
+        self.failures = 0;
+    }
+
+    async fn failed(&mut self) -> Duration {
+        if self.failures == 0 {
+            let message = if self.ever_stable {
+                "Disconnected from the server, reconnecting..."
+            } else {
+                "Cannot connect to the server, retrying..."
+            };
+
+            self.notify(message).await;
+        }
+
+        let delay = Duration::from_millis(exponential_delay(self.failures));
+        self.failures = self.failures.saturating_add(1);
+
+        delay
+    }
+
+    async fn stopped(&mut self, reason: StopReason) {
+        let message = match reason {
+            StopReason::SessionEnded => return,
+            StopReason::ServerHalted => "Stream halted by the server",
+            StopReason::ServerTooOld => "The server version is too old, forwarding failed",
+            StopReason::IncompatibleProtocol => {
+                "CLI not compatible with the server, forwarding failed"
+            }
+        };
+
+        self.notify(message).await;
+    }
+
+    async fn notify(&mut self, message: &str) {
+        let _ = self.notifier.notify(message.to_owned()).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
     use super::*;
+    use crate::notifier::NullNotifier;
+    use crate::session::{self, Metadata, Output, TermInfo};
+    use crate::tty::TtySize;
+
+    #[test]
+    fn forwards_final_events_when_session_ends_during_handshake() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime.block_on(async {
+            time::timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+                let url = format!("ws://{}", listener.local_addr().unwrap())
+                    .parse()
+                    .unwrap();
+
+                let stream = crate::stream::Stream::new();
+                let subscriber = stream.subscriber();
+                let mut live = stream.start(&metadata()).await.unwrap();
+                let mut monitor = subscriber.subscribe().await.unwrap();
+                let shutdown = CancellationToken::new();
+                let task = tokio::spawn(forward(url, subscriber, NullNotifier, shutdown.clone()));
+                let (tcp, _) = listener.accept().await.unwrap();
+
+                live.event(session::Event::Output(
+                    Duration::from_secs(1),
+                    "hello".into(),
+                ))
+                .await
+                .unwrap();
+
+                drop(live);
+                shutdown.cancel();
+
+                // Wait for the local stream to finish before completing the handshake.
+                while let Some(event) = monitor.next().await {
+                    event.unwrap();
+                }
+
+                let mut ws = accept_alis(tcp).await;
+
+                for (name, prefix) in [
+                    ("ALiS header", b"ALiS\x01".as_slice()),
+                    ("init", &[0x01]),
+                    ("output", b"o"),
+                    ("EOT", &[0x04]),
+                ] {
+                    match ws.next().await {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            assert!(bytes.starts_with(prefix), "expected {name}, got {bytes:?}");
+                        }
+
+                        other => panic!("expected {name} frame, got {other:?}"),
+                    }
+                }
+
+                assert_eq!(ws.next().await.unwrap().unwrap(), close_message());
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    fn metadata() -> Metadata {
+        Metadata {
+            time: SystemTime::now(),
+            term: TermInfo {
+                type_: None,
+                version: None,
+                size: TtySize(80, 24),
+                theme: None,
+            },
+            idle_time_limit: None,
+            command: None,
+            title: None,
+            env: HashMap::new(),
+        }
+    }
+
+    // Tungstenite fixes the callback's error type.
+    #[allow(clippy::result_large_err)]
+    async fn accept_alis(tcp: TcpStream) -> WebSocketStream<TcpStream> {
+        tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut response: Response| {
+            response
+                .headers_mut()
+                .insert("sec-websocket-protocol", "v1.alis".parse().unwrap());
+
+            Ok(response)
+        })
+        .await
+        .unwrap()
+    }
 
     #[test]
     fn exponential_delay_is_within_equal_jitter_bounds() {
