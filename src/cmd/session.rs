@@ -14,7 +14,7 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
-use crate::api::{self, StreamChangeset, StreamResponse, Visibility};
+use crate::api::{self, StreamChangeset, Visibility};
 use crate::asciicast::{self, Version};
 use crate::cli::{self, Format, RelayTarget};
 use crate::config::{self, Config};
@@ -56,20 +56,11 @@ impl cli::Session {
         let metadata = self.get_session_metadata(&config.session, term_info)?;
         let file_output = self.get_file_output(&metadata, notifier.clone())?;
         let listener = self.get_listener().await?;
-        let relay = self.get_relay(&metadata, &mut config).await?;
-        let relay_id = relay.as_ref().map(|r| r.id());
         let parent_session_relay_id = get_parent_session_relay_id();
 
-        if relay_id.is_some()
-            && parent_session_relay_id.is_some()
-            && relay_id == parent_session_relay_id
-        {
-            if let Some(Relay { url: Some(url), .. }) = relay {
-                bail!("This shell is already being streamed at {url}");
-            } else {
-                bail!("This shell is already being streamed");
-            }
-        }
+        let relay = self
+            .get_relay(&metadata, &mut config, parent_session_relay_id.as_deref())
+            .await?;
 
         status::info!("asciinema session started");
 
@@ -109,12 +100,16 @@ impl cli::Session {
             ))
         });
 
+        let extra_env = &build_exec_extra_env(&self.env, relay.as_ref().map(|r| &r.id));
+
         let forwarder = relay.map(|relay| {
             tokio::spawn(forwarder::forward(
                 relay.ws_producer_url,
+                relay.resume_request,
                 stream.subscriber(),
                 notifier.clone(),
                 shutdown_token.clone(),
+                time::sleep,
             ))
         });
 
@@ -124,7 +119,6 @@ impl cli::Session {
         }
 
         let command = &build_exec_command(command.as_ref().cloned());
-        let extra_env = &build_exec_extra_env(&self.env, relay_id.as_ref());
 
         let exit_status = {
             let mut raw_tty = tty.open_raw().await?;
@@ -315,6 +309,7 @@ impl cli::Session {
         &mut self,
         metadata: &Metadata,
         config: &mut config::Config,
+        parent_relay_id: Option<&str>,
     ) -> Result<Option<Relay>> {
         let Some(target) = &self.stream_remote else {
             return Ok(None);
@@ -322,18 +317,21 @@ impl cli::Session {
 
         let relay = match target {
             RelayTarget::StreamId(id) => {
-                let stream = self.start_stream(id, metadata, config).await?;
-
-                Relay {
-                    ws_producer_url: stream.ws_producer_url.parse()?,
-                    url: Some(stream.url.parse()?),
-                }
+                self.start_stream(id, metadata, config, parent_relay_id)
+                    .await?
             }
 
-            RelayTarget::WsProducerUrl(url) => Relay {
-                ws_producer_url: url.clone(),
-                url: None,
-            },
+            RelayTarget::WsProducerUrl(url) => {
+                let id = format!("{:x}", hash::fnv1a_128(url.as_str()));
+                check_nested_relay(parent_relay_id, &id, None)?;
+
+                Relay {
+                    id,
+                    ws_producer_url: url.clone(),
+                    url: None,
+                    resume_request: None,
+                }
+            }
         };
 
         Ok(Some(relay))
@@ -344,7 +342,8 @@ impl cli::Session {
         id: &str,
         metadata: &Metadata,
         config: &mut Config,
-    ) -> Result<StreamResponse> {
+        parent_relay_id: Option<&str>,
+    ) -> Result<Relay> {
         let env = if metadata.env.is_empty() {
             Some(None)
         } else {
@@ -359,6 +358,7 @@ impl cli::Session {
 
         let changeset = StreamChangeset {
             live: Some(true),
+            run_token: None,
             title: metadata.title.clone().map(Some),
             term_type: Some(metadata.term.type_.clone()),
             term_version: Some(metadata.term.version.clone()),
@@ -369,15 +369,22 @@ impl cli::Session {
             visibility,
         };
 
-        if id.is_empty() {
-            api::create_stream(changeset, config).await
+        let server_url = config.get_server_url()?;
+
+        let stream = if id.is_empty() {
+            api::create_stream(changeset, config).await?
         } else {
             match &api::list_user_streams(id, config).await?[..] {
                 [] => {
                     bail!("no stream matches \"{id}\"");
                 }
 
-                [stream] => api::update_stream(stream.id, changeset, config).await,
+                [stream] => {
+                    let id = stream_relay_id(&server_url, stream.id);
+                    check_nested_relay(parent_relay_id, &id, Some(&stream.url))?;
+
+                    api::update_stream(stream.id, changeset, config).await?
+                }
 
                 streams => {
                     let urls = streams
@@ -389,7 +396,25 @@ impl cli::Session {
                     bail!("multiple streams match \"{id}\" prefix:\n\n{urls}");
                 }
             }
-        }
+        };
+
+        let resume_request = if let Some(token) = stream.run_token {
+            Some(api::StreamResumeRequest::new(
+                &server_url,
+                &config.get_install_id()?,
+                stream.id,
+                token,
+            ))
+        } else {
+            None
+        };
+
+        Ok(Relay {
+            id: stream_relay_id(&server_url, stream.id),
+            ws_producer_url: stream.ws_producer_url.parse()?,
+            url: Some(stream.url.parse()?),
+            resume_request,
+        })
     }
 
     fn init_logging(&self) -> Result<()> {
@@ -514,16 +539,29 @@ impl TtySelection {
     }
 }
 
-#[derive(Debug)]
 struct Relay {
+    id: String,
     ws_producer_url: Url,
     url: Option<Url>,
+    resume_request: Option<api::StreamResumeRequest>,
 }
 
-impl Relay {
-    fn id(&self) -> String {
-        format!("{:x}", hash::fnv1a_128(self.ws_producer_url.as_ref()))
+fn stream_relay_id(server_url: &Url, stream_id: u64) -> String {
+    let origin = server_url.origin().ascii_serialization();
+
+    format!("{:x}", hash::fnv1a_128(format!("{origin}:{stream_id}")))
+}
+
+fn check_nested_relay(parent_id: Option<&str>, id: &str, url: Option<&str>) -> Result<()> {
+    if parent_id == Some(id) {
+        if let Some(url) = url {
+            bail!("This shell is already being streamed at {url}");
+        } else {
+            bail!("This shell is already being streamed");
+        }
     }
+
+    Ok(())
 }
 
 fn is_zstd_path(path: &Path) -> bool {
@@ -618,6 +656,20 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn stream_relay_id_is_scoped_to_the_server_origin() {
+        let server = Url::parse("https://example.com").unwrap();
+        let same_server = Url::parse("https://example.com:443/path").unwrap();
+        let other_server = Url::parse("https://example.com:8443").unwrap();
+        let id = stream_relay_id(&server, 42);
+        let same_id = stream_relay_id(&same_server, 42);
+        let other_id = stream_relay_id(&other_server, 42);
+
+        assert_ne!(id, stream_relay_id(&server, 43));
+        assert!(check_nested_relay(Some(&id), &same_id, None).is_err());
+        assert!(check_nested_relay(Some(&id), &other_id, None).is_ok());
+    }
 
     #[test]
     fn rejects_append_compression_mismatch() {

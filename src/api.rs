@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::env;
 use std::fmt::Debug;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use reqwest::{header, Response};
+use reqwest::{header, Response, StatusCode};
 use reqwest::{multipart::Form, Client, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ pub struct StreamResponse {
     pub id: u64,
     pub ws_producer_url: String,
     pub url: String,
+    pub run_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +50,8 @@ pub struct RecordingChangeset {
 pub struct StreamChangeset {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,6 +111,7 @@ pub async fn create_recording(
         .host()
         .expect("host presence is checked in parse_server_url")
         .to_string();
+
     let response = handle_response_status(response, &server_hostname, legacy_fallback).await?;
 
     Ok(response.json::<RecordingResponse>().await?)
@@ -233,6 +238,80 @@ fn update_stream_request(
     let builder = add_headers(builder, install_id);
 
     builder.json(&changeset)
+}
+
+pub struct StreamResumeRequest {
+    request: RequestBuilder,
+    run_token: String,
+}
+
+pub enum ResumeOutcome {
+    Resumed(Url),
+    Rejected(String),
+}
+
+impl StreamResumeRequest {
+    pub fn new(server_url: &Url, install_id: &str, stream_id: u64, run_token: String) -> Self {
+        let changeset = StreamChangeset {
+            live: Some(true),
+            run_token: Some(run_token.clone()),
+            ..Default::default()
+        };
+
+        let request = update_stream_request(server_url, install_id, stream_id, changeset)
+            .timeout(Duration::from_secs(10));
+
+        Self { request, run_token }
+    }
+
+    pub async fn send(&self) -> Result<ResumeOutcome> {
+        let response = self
+            .request
+            .try_clone()
+            .expect("JSON request bodies can be cloned")
+            .send()
+            .await?;
+
+        parse_resume_response(response, &self.run_token).await
+    }
+}
+
+async fn parse_resume_response(response: Response, run_token: &str) -> Result<ResumeOutcome> {
+    let status = response.status();
+
+    if status.is_success() {
+        let stream: StreamResponse = response.json().await?;
+
+        if stream.run_token.as_deref() != Some(run_token) {
+            return Ok(ResumeOutcome::Rejected(
+                "The server did not resume this stream run".to_owned(),
+            ));
+        }
+
+        return Ok(ResumeOutcome::Resumed(stream.ws_producer_url.parse()?));
+    }
+
+    let body = response.bytes().await?;
+    let error = parse_error_response(&body);
+    let kind = error.as_ref().and_then(|e| e.error_type.as_deref());
+
+    let retry = status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+        || (status == StatusCode::UNPROCESSABLE_ENTITY
+            && kind == Some("live_stream_limit_reached"));
+
+    let message = error
+        .and_then(format_error_response)
+        .unwrap_or_else(|| format!("Cannot resume stream (HTTP {status})"));
+
+    if retry {
+        bail!(message);
+    }
+
+    Ok(ResumeOutcome::Rejected(message))
 }
 
 async fn parse_stream_response<T: DeserializeOwned>(
@@ -370,10 +449,11 @@ pub fn build_user_agent() -> String {
 #[cfg(test)]
 mod tests {
     use axum::http::{Response as HttpResponse, StatusCode};
-    use tokio::runtime::Runtime;
+    use futures_util::FutureExt;
 
     use super::{
-        format_error_response, handle_response_status, parse_error_response, render_error_response,
+        format_error_response, handle_response_status, parse_error_response, parse_resume_response,
+        render_error_response,
     };
 
     const SERVER_HOSTNAME: &str = "example.com";
@@ -393,6 +473,26 @@ mod tests {
     fn render_error_message(body: &[u8]) -> Option<String> {
         parse_error_response(body)
             .and_then(|response| render_error_response(response, SERVER_HOSTNAME))
+    }
+
+    #[test]
+    fn retries_when_the_resume_error_body_is_interrupted() {
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter([
+            Ok(b"{\"type\":".as_slice()),
+            Err(std::io::Error::other("interrupted response body")),
+        ]));
+
+        let response = HttpResponse::builder()
+            .status(StatusCode::UNPROCESSABLE_ENTITY)
+            .body(body)
+            .unwrap()
+            .into();
+
+        let result = parse_resume_response(response, "run")
+            .now_or_never()
+            .expect("in-memory response should complete immediately");
+
+        assert!(result.is_err());
     }
 
     #[test]
@@ -428,14 +528,14 @@ mod tests {
             )
         );
 
-        let error = Runtime::new()
-            .unwrap()
-            .block_on(handle_response_status(
-                response(StatusCode::FORBIDDEN, std::str::from_utf8(body).unwrap()),
-                SERVER_HOSTNAME,
-                None,
-            ))
-            .unwrap_err();
+        let error = handle_response_status(
+            response(StatusCode::FORBIDDEN, std::str::from_utf8(body).unwrap()),
+            SERVER_HOSTNAME,
+            None,
+        )
+        .now_or_never()
+        .expect("in-memory response should complete immediately")
+        .unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -566,27 +666,27 @@ mod tests {
         assert_eq!(parse_error_message(b""), None);
 
         for body in ["not JSON", ""] {
-            let error = Runtime::new()
-                .unwrap()
-                .block_on(handle_response_status(
-                    response(StatusCode::UNPROCESSABLE_ENTITY, body),
-                    SERVER_HOSTNAME,
-                    Some("The server doesn't support streaming".to_owned()),
-                ))
-                .unwrap_err();
+            let error = handle_response_status(
+                response(StatusCode::UNPROCESSABLE_ENTITY, body),
+                SERVER_HOSTNAME,
+                Some("The server doesn't support streaming".to_owned()),
+            )
+            .now_or_never()
+            .expect("in-memory response should complete immediately")
+            .unwrap_err();
 
             assert_eq!(error.to_string(), "The server doesn't support streaming");
         }
 
         for body in ["not JSON", ""] {
-            let error = Runtime::new()
-                .unwrap()
-                .block_on(handle_response_status(
-                    response(StatusCode::FORBIDDEN, body),
-                    SERVER_HOSTNAME,
-                    None,
-                ))
-                .unwrap_err();
+            let error = handle_response_status(
+                response(StatusCode::FORBIDDEN, body),
+                SERVER_HOSTNAME,
+                None,
+            )
+            .now_or_never()
+            .expect("in-memory response should complete immediately")
+            .unwrap_err();
 
             assert!(error.to_string().contains("403 Forbidden"));
         }
