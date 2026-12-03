@@ -1,8 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static INFO_TO_STDERR: AtomicBool = AtomicBool::new(false);
 
 pub fn disable() {
     ENABLED.store(false, SeqCst);
+}
+
+pub fn redirect_info_to_stderr() {
+    INFO_TO_STDERR.store(true, SeqCst);
 }
 
 macro_rules! info {
@@ -17,7 +22,11 @@ macro_rules! warning {
 
 pub fn do_info(message: String) {
     if ENABLED.load(SeqCst) {
-        println!("::: {message}");
+        if INFO_TO_STDERR.load(SeqCst) {
+            eprintln!("::: {message}");
+        } else {
+            println!("::: {message}");
+        }
     }
 }
 
