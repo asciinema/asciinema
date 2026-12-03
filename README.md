@@ -146,8 +146,13 @@ generation (3.x) of the asciinema CLI, written in Rust.
 The previous generation (2.x), written in Python, can be found in the `python`
 branch.
 
-For toolchain setup and build instructions, see [Building](#building). Run the
-test suite with `cargo test`.
+For toolchain setup and build instructions, see [Building](#building).
+
+Run unit tests with `cargo test` and CLI integration tests with
+`tests/integration.sh`, which uses [Bats](https://bats-core.readthedocs.io/).
+Both Rust and Bats are available in the Nix development shell (`nix develop`).
+To run a subset of integration tests, use
+`tests/integration.sh --filter '^record:'`.
 
 If you'd like to propose or submit any changes, please read the
 [contribution guidelines](CONTRIBUTING.md) first.

@@ -1,5 +1,6 @@
 {
   package,
+  bats,
   shellcheck,
   mkShell,
   rust,
@@ -21,7 +22,10 @@ let
         })
       ];
 
-      packages = [ shellcheck ];
+      packages = [
+        bats
+        shellcheck
+      ];
 
       env.RUST_BACKTRACE = 1;
     };
