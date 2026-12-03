@@ -81,6 +81,19 @@ assert_file_not_empty() {
     fi
 }
 
+assert_file_not_exists() {
+    local file=$1
+    local test_name=$2
+
+    ((TESTS_RUN++))
+    if [[ ! -e "$file" ]]; then
+        log_success "$test_name - file does not exist: $file"
+    else
+        log_error "$test_name - file unexpectedly exists: $file"
+        return 1
+    fi
+}
+
 assert_output_contains() {
     local expected=$1
     local output=$2
@@ -266,6 +279,16 @@ test_record() {
     if "$ASCIINEMA_BIN" record --headless --command 'bash -c "echo start; sleep 2; echo end"' --idle-time-limit 1 --return "$file8"; then rc=0; else rc=$?; fi
     assert_exit_code 0 "$rc" "record idle time limit"
     assert_file_not_empty "$file8" "record idle time limit"
+
+    # Test recording to stdout ("-")
+    local stdout_cast="$TMP_DATA_DIR/record_stdout.cast"
+    local stderr_log="$TMP_DATA_DIR/record_stdout.stderr"
+    if ( cd "$TMP_DATA_DIR" && "$ASCIINEMA_BIN" record --headless --command 'echo "to stdout"' --return - > "$stdout_cast" 2> "$stderr_log" ); then rc=0; else rc=$?; fi
+    assert_exit_code 0 "$rc" "record to stdout"
+    assert_file_contains '"version":3' "$stdout_cast" "record to stdout header"
+    assert_file_contains 'to stdout' "$stdout_cast" "record to stdout content"
+    assert_file_contains 'Recording to -' "$stderr_log" "record to stdout status goes to stderr"
+    assert_file_not_exists "$TMP_DATA_DIR/-" "record to stdout does not create dash file"
 }
 
 test_play() {

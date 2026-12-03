@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::time::{Duration, SystemTime};
@@ -48,6 +49,16 @@ impl cli::Session {
     }
 
     async fn do_run(&mut self) -> Result<i32> {
+        if self.output_file.as_deref() == Some("-") {
+            if io::stdout().is_terminal() {
+                bail!(
+                    "refusing to write the recording to a terminal; redirect stdout or use --output-file"
+                );
+            }
+
+            status::redirect_info_to_stderr();
+        }
+
         let mut config = Config::new(self.server_url.clone())?;
         let command = self.get_command(&config.session);
         let keys = get_key_bindings(&config.session)?;
@@ -180,7 +191,12 @@ impl cli::Session {
             return Ok(None);
         };
 
-        let path = Path::new(path);
+        let path = if path == "-" {
+            Path::new("/dev/stdout")
+        } else {
+            Path::new(path)
+        };
+
         let (overwrite, append) = self.get_file_mode(path)?;
         let compressed = is_zstd_path(path);
 
