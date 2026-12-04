@@ -1,6 +1,7 @@
 {
   package,
   bats,
+  just,
   shellcheck,
   mkShell,
   rust,
@@ -24,6 +25,7 @@ let
 
       packages = [
         bats
+        just
         shellcheck
       ];
 

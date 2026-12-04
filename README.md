@@ -148,11 +148,12 @@ branch.
 
 For toolchain setup and build instructions, see [Building](#building).
 
-Run unit tests with `cargo test` and CLI integration tests with
-`tests/integration.sh`, which uses [Bats](https://bats-core.readthedocs.io/).
-Both Rust and Bats are available in the Nix development shell (`nix develop`).
-To run a subset of integration tests, use
-`tests/integration.sh --filter '^record:'`.
+Run both test suites with `just test`, or use `just unit` for Rust unit tests
+(`cargo test`) and `just integration` for CLI integration tests
+([Bats](https://bats-core.readthedocs.io/)). Rust, Bats, and
+[just](https://just.systems/) are available in the Nix development shell
+(`nix develop`). To run a subset of integration tests, use
+`just integration --filter '^record:'`.
 
 If you'd like to propose or submit any changes, please read the
 [contribution guidelines](CONTRIBUTING.md) first.

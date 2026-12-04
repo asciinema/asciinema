@@ -33,10 +33,10 @@ jobs:
         run: nix develop .#${{ matrix.rust }} --command cargo build --verbose
 
       - name: Run cargo tests
-        run: nix develop .#${{ matrix.rust }} --command cargo test --verbose
+        run: nix develop .#${{ matrix.rust }} --command just unit --verbose
 
       - name: Run integration tests
-        run: nix develop .#${{ matrix.rust }} --command tests/integration.sh
+        run: nix develop .#${{ matrix.rust }} --command just integration
 
       - name: Check formatting
         run: nix develop .#${{ matrix.rust }} --command cargo fmt --check
